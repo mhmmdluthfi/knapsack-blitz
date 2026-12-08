@@ -5,26 +5,36 @@ from bisect import bisect_right
 
 def solve_case(items, W):
     # items: list of (weight, value) with weight <= W and value > 0
+    # Zero-weight items are always taken; peel them off up front so the
+    # solvers below only ever see positive weights.
+    base = 0
+    pos = []
+    for w, v in items:
+        if w == 0:
+            base += v
+        else:
+            pos.append((w, v))
+    items = pos
     n = len(items)
     if n == 0 or W == 0:
-        return 0
+        return base
     sum_w = 0
     sum_v = 0
     for w, v in items:
         sum_w += w
         sum_v += v
     if sum_w <= W:
-        return sum_v
+        return base + sum_v
 
     cap_cost = n * (W if W < sum_w else sum_w)
     val_cost = n * sum_v
     mitm_cost = (1 << (n // 2)) * 6 if n <= 36 else 1 << 62
 
     if mitm_cost <= cap_cost and mitm_cost <= val_cost:
-        return solve_mitm(items, W)
+        return base + solve_mitm(items, W)
     if cap_cost <= val_cost:
-        return solve_cap(items, W, sum_w)
-    return solve_val(items, W, sum_v)
+        return base + solve_cap(items, W, sum_w)
+    return base + solve_val(items, W, sum_v)
 
 
 def solve_cap(items, W, sum_w):
@@ -92,46 +102,79 @@ def solve_val(items, W, sum_v):
     return 0
 
 
-def _subsets(items, W):
-    subs = [(0, 0)]
+def _packed_subsets(items, shift, limit):
+    # Feasible subsets as single packed ints (weight << shift) | value.
+    # shift is the bit length of the total value, so no subset's value
+    # ever carries into the weight bits and packed addition is exact.
+    # A subset stays feasible iff its packed form is below
+    # limit = (W + 1) << shift. Plain ints enumerate and sort far
+    # faster than (weight, value) tuples.
+    subs = [0]
     for w, v in items:
-        subs += [(sw + w, sv + v) for sw, sv in subs if sw + w <= W]
+        pw = (w << shift) + v
+        subs += [p + pw for p in subs if p + pw < limit]
     return subs
 
 
 def solve_mitm(items, W):
-    n = len(items)
-    half = n // 2
-    left = _subsets(items[:half], W)
-    right = _subsets(items[half:], W)
+    shift = sum(v for _, v in items).bit_length()
+    mask = (1 << shift) - 1
+    limit = (W + 1) << shift
+    # Deal items heaviest-first alternately into the two halves: heavy
+    # items are enumerated early in each half, so subsets that bust the
+    # capacity are pruned sooner when W is tight, and the halves stay
+    # balanced in total weight.
+    by_weight = sorted(items, key=lambda p: -p[0])
+    # Pareto frontier of the right half: packed sort is weight-major,
+    # so scanning and keeping only strictly increasing values leaves
+    # weight ascending with value strictly increasing.
+    right = _packed_subsets(by_weight[1::2], shift, limit)
     right.sort()
-    # Pareto frontier of the right half: weight ascending, value strictly
-    # increasing, so each entry beats every lighter one.
     fw = []
     fv = []
     best_v = -1
-    for w, v in right:
+    for p in right:
+        v = p & mask
         if v > best_v:
-            fw.append(w)
+            fw.append(p >> shift)
             fv.append(v)
             best_v = v
-    ans = 0
-    for w, v in left:
-        i = bisect_right(fw, W - w) - 1
-        total = v + fv[i]
-        if total > ans:
-            ans = total
+    max_right = fv[-1]
+    # Seed the answer with a greedy density solution (a feasible lower
+    # bound, usually at or near the optimum) so the bound below can
+    # discard most left subsets without a bisect lookup.
+    ans = max_right
+    gw = 0
+    gv = 0
+    for w, v in sorted(items, key=lambda p: p[1] / p[0], reverse=True):
+        if gw + w <= W:
+            gw += w
+            gv += v
+    if gv > ans:
+        ans = gv
+    br = bisect_right
+    for p in _packed_subsets(by_weight[0::2], shift, limit):
+        v = p & mask
+        # v + max_right is this subset's best possible total; if it
+        # cannot beat the incumbent answer, skip the lookup entirely.
+        if v + max_right > ans:
+            total = v + fv[br(fw, W - (p >> shift)) - 1]
+            if total > ans:
+                ans = total
     return ans
 
 
 def main():
-    in_dir = "/input"
+    # The local scorer stands in for the /input and /output mounts via
+    # env vars; on the real server they are absent and the mounts win.
+    in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
     if os.path.isdir(in_dir):
         names = os.listdir(in_dir)
         name = names[0]
         with open(os.path.join(in_dir, name), "rb") as f:
             data = f.read()
-        out_path = os.path.join("/output", name.rsplit(".", 1)[0] + ".out")
+        out_path = os.path.join(out_dir, name.rsplit(".", 1)[0] + ".out")
     else:
         data = sys.stdin.buffer.read()
         out_path = None
@@ -160,7 +203,7 @@ def main():
     if out_path is None:
         sys.stdout.write(text)
     else:
-        os.makedirs("/output", exist_ok=True)
+        os.makedirs(out_dir, exist_ok=True)
         with open(out_path, "w") as f:
             f.write(text)
 
